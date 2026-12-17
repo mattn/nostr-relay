@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/fiatjaf/eventstore"
 	"github.com/fiatjaf/eventstore/postgresql"
+	"github.com/fiatjaf/eventstore/slicestore"
 	"github.com/fiatjaf/eventstore/sqlite3"
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -63,5 +65,99 @@ func TestSanitizeFilterEmptyLists(t *testing.T) {
 		if _, got := sanitizeFilter(filter); got != tt.unsatisfiable {
 			t.Errorf("%s: unsatisfiable = %v, want %v", tt.json, got, tt.unsatisfiable)
 		}
+	}
+}
+
+// Gift wraps (NIP-59) are only served to the pubkeys they are addressed to,
+// for filters without kinds as well, without taking up the limit and without
+// showing up in COUNT.
+func TestGiftWrapsHiddenFromOthers(t *testing.T) {
+	recipient := strings.Repeat("a", 64)
+	stranger := strings.Repeat("b", 64)
+	backend := &slicestore.SliceStore{}
+	backend.Init()
+	ctx := context.Background()
+	var wraps []string
+	for i := 0; i < 12; i++ {
+		evt := &nostr.Event{
+			ID:        fmt.Sprintf("%064x", i),
+			PubKey:    strings.Repeat("c", 64),
+			CreatedAt: nostr.Timestamp(1000 + i),
+			Kind:      1,
+			Tags:      nostr.Tags{{"p", recipient}},
+		}
+		if i >= 2 {
+			// the newest ten are gift wraps, so they would fill a page
+			evt.Kind = nostr.KindGiftWrap
+			wraps = append(wraps, evt.ID)
+		}
+		backend.SaveEvent(ctx, evt)
+	}
+	store := &relayStore{Store: backend}
+
+	defer func(orig func(context.Context) (string, bool)) { authStatus = orig }(authStatus)
+	as := func(pubkey string) context.Context {
+		authStatus = func(context.Context) (string, bool) { return pubkey, true }
+		return ctx
+	}
+	query := func(ctx context.Context, filter nostr.Filter) []string {
+		ch, err := store.QueryEvents(ctx, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for evt := range ch {
+			ids = append(ids, evt.ID)
+		}
+		return ids
+	}
+	count := func(ctx context.Context, filters ...nostr.Filter) int64 {
+		n, err := store.CountEventsFilters(ctx, filters)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	byP := nostr.Filter{Tags: nostr.TagMap{"p": {recipient}}}
+	limited := byP
+	limited.Limit = 1
+
+	for _, viewer := range []string{"", stranger} {
+		ctx := as(viewer)
+		if got := query(ctx, limited); len(got) != 1 || got[0] != fmt.Sprintf("%064x", 1) {
+			t.Errorf("viewer %q: limit 1 got %v, want the newest kind 1", viewer, got)
+		}
+		if got := query(ctx, byP); len(got) != 2 {
+			t.Errorf("viewer %q: got %d events, want 2", viewer, len(got))
+		}
+		if got := query(ctx, nostr.Filter{IDs: wraps[:1]}); len(got) != 0 {
+			t.Errorf("viewer %q: gift wrap served by id", viewer)
+		}
+		if n := count(ctx, byP); n != 2 {
+			t.Errorf("viewer %q: COUNT = %d, want 2", viewer, n)
+		}
+		if n := count(ctx, nostr.Filter{Kinds: []int{nostr.KindGiftWrap}, Tags: byP.Tags}); n != 0 {
+			t.Errorf("viewer %q: COUNT of gift wraps = %d, want 0", viewer, n)
+		}
+		if n := count(ctx, byP, nostr.Filter{Kinds: []int{5}}); n != 2 {
+			t.Errorf("viewer %q: COUNT of two filters = %d, want 2", viewer, n)
+		}
+	}
+
+	ctx = as(recipient)
+	if got := query(ctx, limited); len(got) != 1 || got[0] != wraps[len(wraps)-1] {
+		t.Errorf("recipient: limit 1 got %v, want the newest gift wrap", got)
+	}
+	if got := query(ctx, nostr.Filter{}); len(got) != 12 {
+		t.Errorf("recipient: got %d events, want 12", len(got))
+	}
+	if n := count(ctx, nostr.Filter{}); n != 12 {
+		t.Errorf("recipient: COUNT = %d, want 12", n)
+	}
+
+	// queries not made for a connection (e.g. internal) are not restricted
+	authStatus = func(context.Context) (string, bool) { return "", false }
+	if got := query(ctx, nostr.Filter{}); len(got) != 12 {
+		t.Errorf("internal: got %d events, want 12", len(got))
 	}
 }
