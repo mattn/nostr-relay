@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,6 +177,160 @@ func sanitizeFilter(filter nostr.Filter) (nostr.Filter, bool) {
 	return filter, false
 }
 
+// giftWrapKinds are NIP-59 gift wraps: stored (1059) and ephemeral (21059).
+var giftWrapKinds = []int{nostr.KindGiftWrap, 21059}
+
+// authStatus reports the pubkey the connection behind ctx has authenticated
+// as ("" if none), and false when ctx does not come from a connection.
+var authStatus = relayer.GetAuthStatus
+
+// giftWrapViewer reports whether the results of filter must be restricted to
+// the gift wraps addressed to the connection's authenticated pubkey, which it
+// returns: gift wraps are only served to their recipients (NIP-59), and that
+// has to hold for filters without kinds too, not just for the ones relayer
+// checks. Queries not made on behalf of a connection are left alone.
+func giftWrapViewer(ctx context.Context, filter nostr.Filter) (string, bool) {
+	pubkey, ok := authStatus(ctx)
+	if !ok {
+		return "", false
+	}
+	if len(filter.Kinds) > 0 && !slices.ContainsFunc(filter.Kinds, isGiftWrapKind) {
+		return "", false
+	}
+	if p, has := filter.Tags["p"]; pubkey != "" && has && len(p) == 1 && p[0] == pubkey {
+		// every gift wrap this can match is addressed to the viewer
+		return "", false
+	}
+	return pubkey, true
+}
+
+func isGiftWrapKind(kind int) bool {
+	return slices.Contains(giftWrapKinds, kind)
+}
+
+// visibleTo reports whether evt may be served to a connection authenticated
+// as pubkey ("" if unauthenticated).
+func visibleTo(evt *nostr.Event, pubkey string) bool {
+	if !isGiftWrapKind(evt.Kind) {
+		return true
+	}
+	return pubkey != "" && evt.Tags.ContainsAny("p", []string{pubkey})
+}
+
+// giftWrapOnly narrows filter to the gift wrap kinds it can match.
+func giftWrapOnly(filter nostr.Filter) (nostr.Filter, bool) {
+	kinds := giftWrapKinds
+	if len(filter.Kinds) > 0 {
+		kinds = nil
+		for _, kind := range filter.Kinds {
+			if isGiftWrapKind(kind) && !slices.Contains(kinds, kind) {
+				kinds = append(kinds, kind)
+			}
+		}
+		if len(kinds) == 0 {
+			return filter, false
+		}
+	}
+	filter.Kinds = kinds
+	return filter, true
+}
+
+// addressedTo narrows filter to the events p-tagging pubkey. It reports false
+// when that cannot be expressed as a single filter: no pubkey, or a "p"
+// condition that does not already allow it.
+func addressedTo(filter nostr.Filter, pubkey string) (nostr.Filter, bool) {
+	if pubkey == "" {
+		return filter, false
+	}
+	if p, has := filter.Tags["p"]; has && !slices.Contains(p, pubkey) {
+		return filter, false
+	}
+	tags := make(nostr.TagMap, len(filter.Tags)+1)
+	for name, values := range filter.Tags {
+		tags[name] = values
+	}
+	tags["p"] = []string{pubkey}
+	filter.Tags = tags
+	return filter, true
+}
+
+// maxGiftWrapPages bounds how many times queryVisibleEvents goes back to the
+// backend to make up for gift wraps it had to drop.
+const maxGiftWrapPages = 10
+
+// queryVisibleEvents runs filter but leaves out the gift wraps pubkey may not
+// see. The backend applies the limit before they are dropped, so the hidden
+// ones would take the place of events the client is entitled to: whenever a
+// page lost some, the next one is read from where it ended (the backends
+// return newest first) until the limit is made up or the events run out.
+func (s *relayStore) queryVisibleEvents(ctx context.Context, filter nostr.Filter, pubkey string) (chan *nostr.Event, error) {
+	first, err := s.Store.QueryEvents(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan *nostr.Event)
+	go func() {
+		defer close(ch)
+		page := first
+		want := filter.Limit // 0: whatever the backend caps the first page at
+		asked := want
+		sent := 0
+		seen := map[string]struct{}{}
+		for pages := 1; ; pages++ {
+			read, fresh, hidden, atOldest := 0, 0, 0, 0
+			var oldest nostr.Timestamp
+			for evt := range page {
+				read++
+				if read == 1 || evt.CreatedAt < oldest {
+					oldest, atOldest = evt.CreatedAt, 0
+				}
+				if evt.CreatedAt == oldest {
+					atOldest++
+				}
+				if _, dup := seen[evt.ID]; dup {
+					continue
+				}
+				seen[evt.ID] = struct{}{}
+				fresh++
+				if !visibleTo(evt, pubkey) {
+					hidden++
+					continue
+				}
+				if want > 0 && sent >= want {
+					continue
+				}
+				select {
+				case ch <- evt:
+					sent++
+				case <-ctx.Done():
+					for range page {
+					}
+					return
+				}
+			}
+			if pages == 1 && want == 0 {
+				want, asked = read, read
+			}
+			// stop once nothing was hidden, the limit is met, the backend ran
+			// out (a short page), or a page brought nothing new
+			if hidden == 0 || sent >= want || read < asked || fresh == 0 || pages >= maxGiftWrapPages {
+				return
+			}
+			// carry on from the oldest timestamp read, where the events
+			// already read come back first; pages double, as the hidden gift
+			// wraps may well go on, up to what the backend returns at most
+			next := filter
+			next.Until = &oldest
+			next.Limit = min(2*asked+atOldest, relayLimitationDocument.MaxLimit)
+			asked = next.Limit
+			if page, err = s.Store.QueryEvents(ctx, next); err != nil {
+				return
+			}
+		}
+	}()
+	return ch, nil
+}
+
 // QueryEvents applies sanitizeFilter so an unsatisfiable tag filter yields an empty
 // result set instead of letting the backend fail the query with "empty tag set".
 func (s *relayStore) QueryEvents(ctx context.Context, filter nostr.Filter) (chan *nostr.Event, error) {
@@ -185,6 +340,9 @@ func (s *relayStore) QueryEvents(ctx context.Context, filter nostr.Filter) (chan
 		close(ch)
 		return ch, nil
 	}
+	if pubkey, restricted := giftWrapViewer(ctx, filter); restricted {
+		return s.queryVisibleEvents(ctx, filter, pubkey)
+	}
 	return s.Store.QueryEvents(ctx, filter)
 }
 
@@ -192,14 +350,7 @@ func (s *relayStore) QueryEvents(ctx context.Context, filter nostr.Filter) (chan
 // as QueryEvents. Wrapping the backend in relayStore hides the underlying
 // eventstore.Counter, so we re-expose it here and delegate to the backend.
 func (s *relayStore) CountEvents(ctx context.Context, filter nostr.Filter) (int64, error) {
-	filter, unsatisfiable := sanitizeFilter(filter)
-	if unsatisfiable {
-		return 0, nil
-	}
-	if counter, ok := s.Store.(eventstore.Counter); ok {
-		return counter.CountEvents(ctx, filter)
-	}
-	return 0, fmt.Errorf("counting is not supported by this backend")
+	return s.CountEventsFilters(ctx, nostr.Filters{filter})
 }
 
 // CountEventsFilters implements NIP-45 counting over several filters at once,
@@ -217,7 +368,57 @@ func (s *relayStore) CountEventsFilters(ctx context.Context, filters nostr.Filte
 		sanitized = append(sanitized, filter)
 	}
 
-	if union, ok := s.Store.(relayer.FiltersCounter); ok {
+	total, err := s.countUnion(ctx, sanitized)
+	if err != nil {
+		return 0, err
+	}
+
+	// Gift wraps the connection may not see must not be counted either, or
+	// COUNT would reveal what REQ hides: take away the ones matching any
+	// filter, less those addressed to the authenticated pubkey.
+	var wraps, own nostr.Filters
+	pubkey := ""
+	for _, filter := range sanitized {
+		viewer, restricted := giftWrapViewer(ctx, filter)
+		if !restricted {
+			continue
+		}
+		pubkey = viewer
+		wrap, ok := giftWrapOnly(filter)
+		if !ok {
+			continue
+		}
+		wraps = append(wraps, wrap)
+		if mine, ok := addressedTo(wrap, pubkey); ok {
+			own = append(own, mine)
+		}
+	}
+	if len(wraps) == 0 {
+		return total, nil
+	}
+	hidden, err := s.countUnion(ctx, wraps)
+	if err != nil {
+		return 0, err
+	}
+	if len(own) > 0 {
+		visible, err := s.countUnion(ctx, own)
+		if err != nil {
+			return 0, err
+		}
+		hidden -= visible
+	}
+	if total -= hidden; total < 0 {
+		total = 0
+	}
+	return total, nil
+}
+
+// countUnion counts the events matching any of the (sanitized) filters.
+func (s *relayStore) countUnion(ctx context.Context, sanitized nostr.Filters) (int64, error) {
+	if len(sanitized) == 0 {
+		return 0, nil
+	}
+	if union, ok := s.Store.(relayer.FiltersCounter); ok && len(sanitized) > 1 {
 		return union.CountEventsFilters(ctx, sanitized)
 	}
 
