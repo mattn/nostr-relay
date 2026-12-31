@@ -595,7 +595,7 @@ var relayLimitationDocument = &nip11.RelayLimitationDocument{
 
 func (r *Relay) GetNIP11InformationDocument() nip11.RelayInformationDocument {
 	info := nip11.RelayInformationDocument{
-		Name:           "nostr-relay",
+		Name:           "Nostr Relay",
 		Description:    "relay powered by the relayer framework",
 		PubKey:         "2c7cc62a697ea3a7826521f3fd34f0cb273693cbe5e9310f35449f43622a5cdc",
 		Contact:        "mattn.jp@gmail.com",
